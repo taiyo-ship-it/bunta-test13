@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Renpho Scale Final</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #fff; text-align: center; padding: 20px; color: #333; }
+        .card { background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 16px; padding: 30px 20px; margin: 20px auto; max-width: 400px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
+        h1 { font-size: 18px; color: #666; margin-bottom: 5px; }
+        
+        #weight-display { font-size: 72px; font-weight: 800; color: #007bff; letter-spacing: -2px; line-height: 1.1; margin: 20px 0; }
+        #unit { font-size: 24px; color: #888; font-weight: normal; }
+        
+        #status { font-size: 14px; color: #888; margin-bottom: 20px; font-weight: 500;}
+        
+        button { background-color: #007bff; color: white; border: none; padding: 18px; font-size: 18px; border-radius: 12px; cursor: pointer; width: 100%; font-weight: bold; box-shadow: 0 4px 0 #0056b3; transition: all 0.2s;}
+        button:active { transform: translateY(4px); box-shadow: none; }
+        button.disconnect { background-color: #6c757d; box-shadow: 0 4px 0 #545b62; }
+        
+        #log { text-align: left; background: #222; color: #0f0; padding: 10px; border-radius: 8px; height: 150px; overflow-y: scroll; font-family: monospace; font-size: 10px; margin-top: 30px; }
+    </style>
+</head>
+<body>
+
+    <h1>Renpho Weight Scale</h1>
+    
+    <div class="card">
+        <div id="status">接続待機中</div>
+        
+        <div id="weight-display">0.00<span id="unit">kg</span></div>
+
+        <button id="connectBtn" onclick="connectToScale()">計測スタート</button>
+        <button id="disconnectBtn" onclick="disconnectFromScale()" class="disconnect" style="display:none;">終了・切断</button>
+    </div>
+
+    <div id="log">ログ: 待機中...</div>
+
+    <script>
+        let bluetoothDevice;
+        let dataCharacteristic;
+        
+        const RENPHO_SERVICE_UUID = '0000ffe0-0000-1000-8000-00805f9b34fb';
+        const RENPHO_CHAR_UUID    = '0000ffe1-0000-1000-8000-00805f9b34fb';
+
+        function log(msg) {
+            const logDiv = document.getElementById('log');
+            const time = new Date().toLocaleTimeString().split(' ')[0];
+            logDiv.innerHTML = `[${time}] ${msg}<br>` + logDiv.innerHTML;
+        }
+        function updateStatus(msg) { document.getElementById('status').innerText = msg; }
+
+        async function connectToScale() {
+            try {
+                updateStatus('デバイスを選択してください');
+                bluetoothDevice = await navigator.bluetooth.requestDevice({
+                    filters: [{ services: [RENPHO_SERVICE_UUID] }],
+                    optionalServices: [RENPHO_SERVICE_UUID]
+                });
+
+                bluetoothDevice.addEventListener('gattserverdisconnected', onDisconnected);
+                updateStatus('接続中...');
+
+                const server = await bluetoothDevice.gatt.connect();
+                const service = await server.getPrimaryService(RENPHO_SERVICE_UUID);
+                dataCharacteristic = await service.getCharacteristic(RENPHO_CHAR_UUID);
+
+                await dataCharacteristic.startNotifications();
+                dataCharacteristic.addEventListener('characteristicvaluechanged', handleDataChange);
+                
+                updateStatus('計測できます (体重計に乗ってください)');
+                document.getElementById('connectBtn').style.display = 'none';
+                document.getElementById('disconnectBtn').style.display = 'block';
+
+            } catch (error) {
+                log("Error: " + error.message);
+                updateStatus('接続キャンセル');
+            }
+        }
+
+        function handleDataChange(event) {
+            const value = event.target.value;
+            if (value.byteLength < 4) return;
+
+            // 先頭バイトを取得（パケットの種類を判別）
+            const header = value.getUint8(0); 
+
+            // 生データをログ表示（デバッグ用）
+            let hexStr = [];
+            for(let i=0; i<value.byteLength; i++) hexStr.push(value.getUint8(i).toString(16).toUpperCase().padStart(2,'0'));
+            log(`${hexStr.join(' ')}`);
+
+            // --- パケット判別ロジック ---
+
+            // パターンA: 0xCF または 0x1D または 0x02 で始まるパケット（これが体重データ）
+            // Renphoの多くのモデルは 0xCF で体重を送ります
+            if (header === 0xCF || header === 0x1D || header === 0x02) {
+                
+                // バイト2と3を結合して体重を計算
+                const weightRaw = (value.getUint8(2) << 8) | value.getUint8(3);
+                const weightKg = weightRaw / 100;
+
+                // 画面更新 (異常値を除外)
+                if (weightKg > 0 && weightKg < 200) {
+                    document.getElementById('weight-display').innerHTML = 
+                        `${weightKg.toFixed(2)}<span id="unit">kg</span>`;
+                    updateStatus('計測データ受信中...');
+                }
+            }
+            
+            // パターンB: 0x12 で始まるパケット（前回誤検知したもの）
+            else if (header === 0x12) {
+                // これは「体脂肪計算用の電気抵抗値」なので体重表示は更新しない！
+                // ログにだけ残す
+                log("-> 解析データ(無視): インピーダンス受信");
+            }
+        }
+
+        function onDisconnected() {
+            updateStatus('未接続');
+            document.getElementById('connectBtn').style.display = 'block';
+            document.getElementById('disconnectBtn').style.display = 'none';
+        }
+
+        function disconnectFromScale() {
+            if (bluetoothDevice && bluetoothDevice.gatt.connected) {
+                bluetoothDevice.gatt.disconnect();
+            }
+        }
+    </script>
+</body>
+</html>
